@@ -9,12 +9,10 @@ console.log(`ws server is listening on PORT ${PORT}`);
 
 const REDIS_HOST = process.env.REDIS_HOST || "127.0.0.1";
 const REDIS_PORT = Number(process.env.REDIS_PORT) || 6379;
-
 const pub = new Redis({ host: REDIS_HOST, port: REDIS_PORT });
 const sub = new Redis({ host: REDIS_HOST, port: REDIS_PORT });
-
-pub.on("error", (e) => console.error("pub error:", e.message));
-sub.on("error", (e) => console.error("sub error:", e.message));
+pub.on("error", (e) => console.error(`pub error : ${getErrorMessage(e)}`));
+sub.on("error", (e) => console.error(`sub error : ${getErrorMessage(e)}`));
 
 interface Client { id: string, name: string, roomId: string };
 const rooms = new Map<string, Set<WebSocket>>();
@@ -30,7 +28,7 @@ function leaveRoom(ws: WebSocket) {
     const client = clients.get(ws);
     if (!client) return;
     pub.hdel(`users:${client.roomId}`, client.id)
-        .catch((e) => console.error("hdel failed:", e.message))
+        .catch((e) => console.error(`hdel failed : ${getErrorMessage(e)}`));
 
     const members = rooms.get(client.roomId);
     if (members) {
@@ -42,7 +40,7 @@ function leaveRoom(ws: WebSocket) {
         if (members.size === 0) {
             rooms.delete(client.roomId);
             sub.unsubscribe(`room:${client.roomId}`)
-                .catch((e) => console.error("unsubscribe failed:", e.message))
+                .catch((e) => console.error(`unsubscribe failed : ${getErrorMessage(e)}`));
         }
     }
     sendUsers(client.roomId);
@@ -52,11 +50,11 @@ function saveChat(roomId: string, msg: ServerMsg) {
     const key = `history:${roomId}`
     pub.lpush(key, JSON.stringify(msg))
         .then(() => pub.ltrim(key, 0, 49))
-        .catch((e) => console.error("saveChat failed:", e.message))
+        .catch((e) => console.error(`savechat failed : ${getErrorMessage(e)}`));
 }
 function broadCast(roomId: string, msg: ServerMsg) {
     pub.publish(`room:${roomId}`, JSON.stringify(msg))
-        .catch((e) => console.error("publish failed :", e.message));
+        .catch((e) => console.error(`publish failed : ${getErrorMessage(e)}`));
 }
 async function sendUsers(roomId: string) {
     try {
@@ -64,8 +62,13 @@ async function sendUsers(roomId: string) {
         broadCast(roomId, { type: "users", payload: { users } });
     }
     catch (e) {
-        console.error("sendUsers failed :", e);
+        console.error(`sendUsers failed : ${getErrorMessage(e)}`);
     }
+}
+function getErrorMessage(error: unknown): string {
+    if (error instanceof Error)
+        return error.message;
+    return String(error);
 }
 
 sub.on("message", (channel, message) => {
@@ -167,7 +170,7 @@ wss.on('connection', (ws) => {
                 saveChat(client.roomId, out);
             }
         } catch (e) {
-            console.error("message handler failed :", e);
+            console.error(`message handler failed : ${getErrorMessage(e)}`);
             ws.send(JSON.stringify({ type: "error", payload: { message: "server error" } }));
         }
     })
@@ -192,7 +195,7 @@ const sweeper = setInterval(() => {
 const renewer = setInterval(() => {
     for (const c of clients.values()) {
         pub.hexpire(`users:${c.roomId}`, 30, "FIELDS", 1, c.id)
-            .catch((e) => console.error("renew failed :", e.message));
+            .catch((e) => console.error(`renewer failed : ${getErrorMessage(e)}`));
     }
 }, 10_000);
 wss.on("close", () => {
