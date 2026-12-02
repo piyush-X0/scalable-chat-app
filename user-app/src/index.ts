@@ -1,7 +1,7 @@
 import { WebSocketServer, WebSocket } from 'ws';
-import { ClientMsgSchema } from './validation';
 import Redis from 'ioredis';
 import { randomUUID } from 'crypto';
+import { ClientMsgSchema, firstIssue, getErrorMessage } from './validation';
 import { ServerMsg, Msg, sendRaw, send } from './messages';
 import { Channel_prefix, keys } from './confg';
 
@@ -24,8 +24,7 @@ const alive = new Set<WebSocket>();
 function leaveRoom(ws: WebSocket) {
     const client = clients.get(ws);
     if (!client) return;
-    pub.hdel(keys.users(client.roomId), client.id)
-        .catch((e) => console.error(`hdel failed : ${getErrorMessage(e)}`));
+    removeMember(client.roomId, client.id);
 
     const members = rooms.get(client.roomId);
     if (members) {
@@ -58,10 +57,17 @@ async function sendUsers(roomId: string) {
         console.error(`sendUsers failed : ${getErrorMessage(e)}`);
     }
 }
-function getErrorMessage(error: unknown): string {
-    if (error instanceof Error)
-        return error.message;
-    return String(error);
+async function addMembers(roomId: string, id: string, name: string) {
+    await pub.hset(keys.users(roomId), id, name)
+    await pub.hexpire(keys.users(roomId), 30, "FIELDS", 1, id);
+}
+function renewMember(roomId: string, id: string) {
+    pub.hexpire(keys.users(roomId), 30, "FIELDS", 1, id)
+        .catch((e) => console.error(`renewer failed : ${getErrorMessage(e)}`));
+}
+function removeMember(roomId: string, id: string) {
+    pub.hdel(keys.users(roomId), id)
+        .catch((e) => console.error(`hdel failed : ${getErrorMessage(e)}`));
 }
 
 sub.on("message", (channel, message) => {
@@ -113,12 +119,8 @@ wss.on('connection', (ws) => {
             }
             const parsed = ClientMsgSchema.safeParse(raw);
 
-            if (!parsed.success) {
-                const issue = parsed.error.issues[0];
-                const field = issue?.path.join(".") ?? "message";
-                send(ws, Msg.error(`${field}: ${issue?.message ?? "invalid"}`));
-                return;
-            }
+            if (!parsed.success)
+                return send(ws, Msg.error(firstIssue(parsed.error)));
             const msg = parsed.data;
 
             if (msg.type === "join") {
@@ -132,8 +134,7 @@ wss.on('connection', (ws) => {
                 }
                 rooms.get(roomId)?.add(ws);
                 clients.set(ws, { id, name, roomId });
-                await pub.hset(keys.users(roomId), id, name)
-                await pub.hexpire(keys.users(roomId), 30, "FIELDS", 1, id);
+                await addMembers(roomId, id, name);
 
                 const past = await pub.lrange(keys.history(roomId), 0, -1);
                 for (const message of past.reverse()) {
@@ -176,8 +177,7 @@ const sweeper = setInterval(() => {
 }, 30_000);
 const renewer = setInterval(() => {
     for (const c of clients.values()) {
-        pub.hexpire(keys.users(c.roomId), 30, "FIELDS", 1, c.id)
-            .catch((e) => console.error(`renewer failed : ${getErrorMessage(e)}`));
+        renewMember(c.roomId, c.id);
     }
 }, 10_000);
 wss.on("close", () => {

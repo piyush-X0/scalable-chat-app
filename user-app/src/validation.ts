@@ -1,5 +1,5 @@
 
-import { z } from "zod";
+import { z, ZodError } from "zod";
 
 export const ClientMsgSchema = z.discriminatedUnion("type", [
     z.object({
@@ -22,3 +22,14 @@ export const ClientMsgSchema = z.discriminatedUnion("type", [
         })
     }),
 ]);
+export function getErrorMessage(error: unknown): string {
+    if (error instanceof Error)
+        return error.message;
+    return String(error);
+}
+export function firstIssue(error: ZodError): string {
+    const issue = error.issues[0];
+    if (!issue) return "Invalid message";
+    const field = issue.path.join(".") || "message";
+    return `${field}: ${issue.message}`
+}
