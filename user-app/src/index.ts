@@ -2,6 +2,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { ClientMsgSchema } from './validation';
 import Redis from 'ioredis';
 import { randomUUID } from 'crypto';
+import { ServerMsg, Msg, sendRaw, send } from './messages';
 
 const PORT = Number(process.env.PORT) || 8080;
 const wss = new WebSocketServer({ port: PORT, maxPayload: 4 * 1024 });
@@ -19,11 +20,6 @@ const rooms = new Map<string, Set<WebSocket>>();
 const clients = new Map<WebSocket, Client>();
 const alive = new Set<WebSocket>();
 
-type ServerMsg = | { type: "chat", payload: { from: string, message: string } }
-    | { type: "system", payload: { message: string } }
-    | { type: "users", payload: { users: string[] } }
-    | { type: "error", payload: { message: string } };
-
 function leaveRoom(ws: WebSocket) {
     const client = clients.get(ws);
     if (!client) return;
@@ -33,10 +29,7 @@ function leaveRoom(ws: WebSocket) {
     const members = rooms.get(client.roomId);
     if (members) {
         members.delete(ws);
-        broadCast(client.roomId, {
-            type: "system",
-            payload: { message: `${client.name} left` }
-        });
+        broadCast(client.roomId, Msg.system(`${client.name} left`))
         if (members.size === 0) {
             rooms.delete(client.roomId);
             sub.unsubscribe(`room:${client.roomId}`)
@@ -59,7 +52,7 @@ function broadCast(roomId: string, msg: ServerMsg) {
 async function sendUsers(roomId: string) {
     try {
         const users = await pub.hvals(`users:${roomId}`);
-        broadCast(roomId, { type: "users", payload: { users } });
+        broadCast(roomId, Msg.users(users));
     }
     catch (e) {
         console.error(`sendUsers failed : ${getErrorMessage(e)}`);
@@ -76,7 +69,7 @@ sub.on("message", (channel, message) => {
     const members = rooms.get(roomId);
     if (!members) return;
     for (const c of members) {
-        if (c.readyState === WebSocket.OPEN) c.send(message);
+        sendRaw(c, message);
     }
 });
 
@@ -97,7 +90,7 @@ function allow(ws: WebSocket): boolean {
 wss.on('connection', (ws) => {
     console.log(`[${PORT}] new connection`);
     const id = randomUUID();
-    ws.on('error', console.error)
+    ws.on('error', console.error);
 
     alive.add(ws);
     ws.on("pong", () => alive.add(ws));
@@ -109,13 +102,13 @@ wss.on('connection', (ws) => {
 
             try {
                 if (!allow(ws)) {
-                    ws.send(JSON.stringify({ type: "error", payload: { message: "slow down" } }));
+                    send(ws, Msg.error("slow down"));
                     console.log(`slow down`);
                     return;
                 }
                 raw = JSON.parse(data.toString());
             } catch (e) {
-                ws.send(JSON.stringify({ type: "error", payload: { message: "invalid JSON" } }));
+                send(ws, Msg.error("invalid JSON"));
                 return;
             }
             const parsed = ClientMsgSchema.safeParse(raw);
@@ -123,10 +116,7 @@ wss.on('connection', (ws) => {
             if (!parsed.success) {
                 const issue = parsed.error.issues[0];
                 const field = issue?.path.join(".") ?? "message";
-                ws.send(JSON.stringify({
-                    type: "error",
-                    payload: { message: `${field}: ${issue?.message ?? "invalid"}` },
-                }));
+                send(ws, Msg.error(`${field}: ${issue?.message ?? "invalid"}`));
                 return;
             }
             const msg = parsed.data;
@@ -146,32 +136,24 @@ wss.on('connection', (ws) => {
                 await pub.hexpire(`users:${roomId}`, 30, "FIELDS", 1, id);
 
                 const past = await pub.lrange(`history:${roomId}`, 0, -1);
-                for (const m of past.reverse()) {
-                    if (ws.readyState === WebSocket.OPEN) ws.send(m);
+                for (const message of past.reverse()) {
+                    sendRaw(ws, message);
                 }
-
-                broadCast(roomId, {
-                    type: "system",
-                    payload: { message: `${name} joined` }
-                });
+                broadCast(roomId, Msg.system(`${name} joined`));
                 sendUsers(roomId);
             }
             if (msg.type === "chat") {
                 const client = clients.get(ws);
                 if (!client) {
-                    ws.send(JSON.stringify({ type: "error", payload: { message: "join a room first" } }));
+                    send(ws, Msg.error("join a room first"));
                     return;
                 };
-                const out: ServerMsg = {
-                    type: "chat",
-                    payload: { from: client.name, message: msg.payload.message }
-                }
-                broadCast(client.roomId, out);
-                saveChat(client.roomId, out);
+                broadCast(client.roomId, Msg.chat(client.name, msg.payload.message));
+                saveChat(client.roomId, Msg.chat(client.name, msg.payload.message));
             }
         } catch (e) {
             console.error(`message handler failed : ${getErrorMessage(e)}`);
-            ws.send(JSON.stringify({ type: "error", payload: { message: "server error" } }));
+            send(ws, Msg.error("server error"));
         }
     })
     ws.on("close", () => {
