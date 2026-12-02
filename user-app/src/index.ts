@@ -3,6 +3,7 @@ import { ClientMsgSchema } from './validation';
 import Redis from 'ioredis';
 import { randomUUID } from 'crypto';
 import { ServerMsg, Msg, sendRaw, send } from './messages';
+import { Channel_prefix, keys } from './confg';
 
 const PORT = Number(process.env.PORT) || 8080;
 const wss = new WebSocketServer({ port: PORT, maxPayload: 4 * 1024 });
@@ -23,7 +24,7 @@ const alive = new Set<WebSocket>();
 function leaveRoom(ws: WebSocket) {
     const client = clients.get(ws);
     if (!client) return;
-    pub.hdel(`users:${client.roomId}`, client.id)
+    pub.hdel(keys.users(client.roomId), client.id)
         .catch((e) => console.error(`hdel failed : ${getErrorMessage(e)}`));
 
     const members = rooms.get(client.roomId);
@@ -32,7 +33,7 @@ function leaveRoom(ws: WebSocket) {
         broadCast(client.roomId, Msg.system(`${client.name} left`))
         if (members.size === 0) {
             rooms.delete(client.roomId);
-            sub.unsubscribe(`room:${client.roomId}`)
+            sub.unsubscribe(keys.channel(client.roomId))
                 .catch((e) => console.error(`unsubscribe failed : ${getErrorMessage(e)}`));
         }
     }
@@ -40,18 +41,17 @@ function leaveRoom(ws: WebSocket) {
     clients.delete(ws);
 }
 function saveChat(roomId: string, msg: ServerMsg) {
-    const key = `history:${roomId}`
-    pub.lpush(key, JSON.stringify(msg))
-        .then(() => pub.ltrim(key, 0, 49))
+    pub.lpush(keys.history(roomId), JSON.stringify(msg))
+        .then(() => pub.ltrim(keys.history(roomId), 0, 49))
         .catch((e) => console.error(`savechat failed : ${getErrorMessage(e)}`));
 }
 function broadCast(roomId: string, msg: ServerMsg) {
-    pub.publish(`room:${roomId}`, JSON.stringify(msg))
+    pub.publish(keys.channel(roomId), JSON.stringify(msg))
         .catch((e) => console.error(`publish failed : ${getErrorMessage(e)}`));
 }
 async function sendUsers(roomId: string) {
     try {
-        const users = await pub.hvals(`users:${roomId}`);
+        const users = await pub.hvals(keys.users(roomId));
         broadCast(roomId, Msg.users(users));
     }
     catch (e) {
@@ -65,7 +65,7 @@ function getErrorMessage(error: unknown): string {
 }
 
 sub.on("message", (channel, message) => {
-    const roomId = channel.slice("room:".length);
+    const roomId = channel.slice(Channel_prefix.length);
     const members = rooms.get(roomId);
     if (!members) return;
     for (const c of members) {
@@ -127,15 +127,15 @@ wss.on('connection', (ws) => {
 
                 leaveRoom(ws);
                 if (!rooms.has(roomId)) {
-                    await sub.subscribe(`room:${roomId}`);
+                    await sub.subscribe(keys.channel(roomId));
                     rooms.set(roomId, new Set())
                 }
                 rooms.get(roomId)?.add(ws);
                 clients.set(ws, { id, name, roomId });
-                await pub.hset(`users:${roomId}`, id, name)
-                await pub.hexpire(`users:${roomId}`, 30, "FIELDS", 1, id);
+                await pub.hset(keys.users(roomId), id, name)
+                await pub.hexpire(keys.users(roomId), 30, "FIELDS", 1, id);
 
-                const past = await pub.lrange(`history:${roomId}`, 0, -1);
+                const past = await pub.lrange(keys.history(roomId), 0, -1);
                 for (const message of past.reverse()) {
                     sendRaw(ws, message);
                 }
@@ -176,7 +176,7 @@ const sweeper = setInterval(() => {
 }, 30_000);
 const renewer = setInterval(() => {
     for (const c of clients.values()) {
-        pub.hexpire(`users:${c.roomId}`, 30, "FIELDS", 1, c.id)
+        pub.hexpire(keys.users(c.roomId), 30, "FIELDS", 1, c.id)
             .catch((e) => console.error(`renewer failed : ${getErrorMessage(e)}`));
     }
 }, 10_000);
