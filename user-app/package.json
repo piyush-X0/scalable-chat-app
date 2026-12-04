@@ -4,7 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "tsc -b && node ./dist/index.js"
+    "dev": "tsc -b && node ./dist/index.js",
+    "test:slow-redis": "tsx test/slow-redis-proxy.ts",
+    "test:join-race": "tsx test/join-race.ts"
   },
   "keywords": [],
   "author": "",
