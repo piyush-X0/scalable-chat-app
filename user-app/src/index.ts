@@ -17,24 +17,51 @@ pub.on("error", (e) => console.error(`pub error : ${getErrorMessage(e)}`));
 sub.on("error", (e) => console.error(`sub error : ${getErrorMessage(e)}`));
 
 interface Client { id: string, name: string, roomId: string };
-const rooms = new Map<string, Set<WebSocket>>();
+// A room exists on this node from the moment the first local socket asks for it.
+// `ready` resolves once the Redis SUBSCRIBE for the room is active, so every
+// joiner (first or hundredth) can await the same subscription instead of racing.
+interface Room { members: Set<WebSocket>, ready: Promise<void> };
+const rooms = new Map<string, Room>();
 const clients = new Map<WebSocket, Client>();
 const alive = new Set<WebSocket>();
+
+// No `await` between the lookup and `rooms.set`, so in single-threaded JS no other
+// join can slip in between them and replace the room (and drop its members).
+function getOrCreateRoom(roomId: string): Room {
+    const existing = rooms.get(roomId);
+    if (existing) return existing;
+
+    const room: Room = { members: new Set(), ready: Promise.resolve() };
+    room.ready = sub.subscribe(keys.channel(roomId)).then(
+        () => undefined,
+        (e) => {
+            // failed subscription: forget the room so the next join retries from scratch
+            if (rooms.get(roomId) === room) rooms.delete(roomId);
+            throw e;
+        });
+    rooms.set(roomId, room);
+    return room;
+}
+
+// Remove one socket; when the last one leaves, drop the room and its subscription.
+function dropFromRoom(roomId: string, room: Room, ws: WebSocket) {
+    room.members.delete(ws);
+    if (room.members.size === 0 && rooms.get(roomId) === room) {
+        rooms.delete(roomId);
+        sub.unsubscribe(keys.channel(roomId))
+            .catch((e) => console.error(`unsubscribe failed : ${getErrorMessage(e)}`));
+    }
+}
 
 function leaveRoom(ws: WebSocket) {
     const client = clients.get(ws);
     if (!client) return;
     removeMember(client.roomId, client.id);
 
-    const members = rooms.get(client.roomId);
-    if (members) {
-        members.delete(ws);
+    const room = rooms.get(client.roomId);
+    if (room) {
+        dropFromRoom(client.roomId, room, ws);
         broadCast(client.roomId, Msg.system(`${client.name} left`))
-        if (members.size === 0) {
-            rooms.delete(client.roomId);
-            sub.unsubscribe(keys.channel(client.roomId))
-                .catch((e) => console.error(`unsubscribe failed : ${getErrorMessage(e)}`));
-        }
     }
     sendUsers(client.roomId);
     clients.delete(ws);
@@ -72,9 +99,9 @@ function removeMember(roomId: string, id: string) {
 
 sub.on("message", (channel, message) => {
     const roomId = channel.slice(Channel_prefix.length);
-    const members = rooms.get(roomId);
-    if (!members) return;
-    for (const c of members) {
+    const room = rooms.get(roomId);
+    if (!room) return;
+    for (const c of room.members) {
         sendRaw(c, message);
     }
 });
@@ -128,11 +155,19 @@ wss.on('connection', (ws) => {
                 if (clients.get(ws)?.roomId === roomId) return;
 
                 leaveRoom(ws);
-                if (!rooms.has(roomId)) {
-                    await sub.subscribe(keys.channel(roomId));
-                    rooms.set(roomId, new Set())
+                const room = getOrCreateRoom(roomId);
+                room.members.add(ws);   // same tick as the lookup: the room can't be replaced under us
+                try {
+                    await room.ready;   // everyone joining this room waits on the same SUBSCRIBE
+                } catch (e) {
+                    dropFromRoom(roomId, room, ws);
+                    throw e;            // handled by the outer catch -> "server error"
                 }
-                rooms.get(roomId)?.add(ws);
+                if (ws.readyState !== WebSocket.OPEN) {
+                    // socket died while we waited; leaveRoom() couldn't see it yet, so clean up here
+                    dropFromRoom(roomId, room, ws);
+                    return;
+                }
                 clients.set(ws, { id, name, roomId });
                 await addMembers(roomId, id, name);
 
